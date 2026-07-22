@@ -146,9 +146,18 @@ function parseScannedValue(raw){
     const k=url.searchParams.get('key'); if(k) return { type:'key', id:k.trim().toUpperCase() };
     const b=url.searchParams.get('box'); if(b) return { type:'box', id:b.trim().toUpperCase() };
   }catch(e){}
-  const upper = text.toUpperCase();
-  if(state.boxes.some(b=>b.id===upper)) return { type:'box', id:upper };
-  return { type:'key', id:upper }; // default: barcode selain box dianggap key
+const upper = extractPlate(text.toUpperCase());
+
+if(state.boxes.some(b => b.id === upper)){
+  return { type:'box', id:upper };
+}
+
+return { type:'key', id:upper };
+}
+
+function extractPlate(raw){
+  const match = raw.match(/^(.*?)(KM\d+)$/);
+  return match ? match[1] : raw;
 }
 
 /* ============ ENTRY: SCAN BARCODE BOX ============ */
