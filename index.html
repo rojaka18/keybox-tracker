@@ -78,17 +78,23 @@
       <div id="reader" style="width:100%"></div>
       <div class="btn-row">
         <button class="btn btn-outline" id="scanToggleBtn" onclick="toggleScanner()">Open Camera</button>
+        <button class="btn btn-outline" id="flipBtn">Change the Camera</button>
       </div>
     </div>
   </div>
 </div>
 
 <div class="toast" id="toast"></div>
+<div id="loadingOverlay" style="display:none;position:fixed;inset:0;background:rgba(15,51,45,0.55);z-index:200;align-items:center;justify-content:center;flex-direction:column;gap:14px;">
+  <div style="width:44px;height:44px;border:4px solid rgba(255,255,255,0.3);border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite;"></div>
+  <div style="color:#fff;font-size:14px;font-weight:600;">Loading...</div>
+</div>
+<style>@keyframes spin{to{transform:rotate(360deg);}}</style>
 
 <script>
 /* ============ CONFIG & DATA ============ */
 const CONFIG = { SCRIPT_URL: 'https://script.google.com/macros/s/AKfycbxtvPlIZbIqDPi7Z7wW7LDjq0jhYCsJNOEGKo_hn_64dZUHyJAfba_EO4ju6_0eo6nf/exec' };
-let state = { boxes: [], log: [] }; // log: urutan asli dari sheet (ascending waktu)
+let state = { boxes: [], log: [], keyMaster: [] };
 
 function scriptReady(){ return CONFIG.SCRIPT_URL && CONFIG.SCRIPT_URL.indexOf('https://script.google.com') === 0; }
 
@@ -100,10 +106,15 @@ async function apiCall(action, data){
   }catch(err){ showToast('Gagal menghubungi server: '+err.message); return { success:false, error:err.message }; }
 }
 
+function showLoading(){ document.getElementById('loadingOverlay').style.display='flex'; }
+function hideLoading(){ document.getElementById('loadingOverlay').style.display='none'; }
+
 async function loadAllData(){
   if(!scriptReady()) return;
+  showLoading();
   const res = await apiCall('getAll');
-  if(res && res.success){ state.boxes = res.boxes||[]; state.log = res.log||[]; }
+  hideLoading();
+  if(res && res.success){ state.boxes = res.boxes||[]; state.log = res.log||[]; state.keyMaster = res.keyMaster||[]; }
 }
 
 function showToast(msg){
@@ -111,8 +122,7 @@ function showToast(msg){
   setTimeout(()=>t.classList.remove('show'), 2200);
 }
 
-/* ============ LOGIKA INTI: lokasi & status key dari histori terakhir ============ */
-// entries log key tertentu, urutan ascending (lama -> baru), langsung dari state.log
+/* ============ LOGIKA INTI ============ */
 function entriesForKey(keyId){ return state.log.filter(l=>l.keyId===keyId); }
 
 function latestEntryForKey(keyId){
@@ -120,25 +130,43 @@ function latestEntryForKey(keyId){
   return entries.length ? entries[entries.length-1] : null;
 }
 
-// Semua key yang box-nya (histori terakhir) = boxId tertentu
 function keysCurrentlyInBox(boxId){
   const byKey = {};
-  state.log.forEach(l=>{ if(l.keyId) byKey[l.keyId] = l; }); // overwrite -> entri terakhir per key
+  state.log.forEach(l=>{ if(l.keyId) byKey[l.keyId] = l; });
   return Object.keys(byKey)
     .filter(keyId => byKey[keyId].boxId === boxId)
     .map(keyId => ({ keyId, lastEntry: byKey[keyId] }));
 }
 
-/* ============ SCANNER (generic) ============ */
-let html5QrCode=null, scannerActive=false;
-function startScanner(readerElementId, onResult){
+/* ============ SCANNER ============ */
+let html5QrCode=null, scannerActive=false, currentCameraIndex=0, cameraList=[];
+
+async function getCameras(){
+  if(cameraList.length>0) return cameraList;
+  try{ cameraList = await Html5Qrcode.getCameras(); } catch(e){ cameraList=[]; }
+  return cameraList;
+}
+
+async function startScanner(readerElementId, onResult){
   if(scannerActive) stopScanner();
+  const cameras = await getCameras();
+  const cameraConfig = cameras.length>0
+    ? { deviceId:{ exact: cameras[Math.min(currentCameraIndex, cameras.length-1)].id } }
+    : { facingMode:'environment' };
   html5QrCode = new Html5Qrcode(readerElementId);
-  html5QrCode.start({facingMode:"environment"},{fps:10,qrbox:220},
+  html5QrCode.start(cameraConfig, {fps:15, qrbox:220},
     (decodedText)=>{ stopScanner(); onResult(decodedText); }, ()=>{}
   ).then(()=>{ scannerActive=true; }).catch(()=>{ showToast('Kamera tidak bisa diakses.'); });
 }
+
 function stopScanner(){ if(html5QrCode && scannerActive) html5QrCode.stop().catch(()=>{}); scannerActive=false; }
+
+async function flipCamera(readerElementId, onResult){
+  const cameras = await getCameras();
+  if(cameras.length<2){ showToast('Tidak ada kamera lain'); return; }
+  currentCameraIndex = (currentCameraIndex+1) % cameras.length;
+  startScanner(readerElementId, onResult);
+}
 
 function parseScannedValue(raw){
   const text=(raw||'').trim();
@@ -146,13 +174,9 @@ function parseScannedValue(raw){
     const k=url.searchParams.get('key'); if(k) return { type:'key', id:k.trim().toUpperCase() };
     const b=url.searchParams.get('box'); if(b) return { type:'box', id:b.trim().toUpperCase() };
   }catch(e){}
-const upper = extractPlate(text.toUpperCase());
-
-if(state.boxes.some(b => b.id === upper)){
-  return { type:'box', id:upper };
-}
-
-return { type:'key', id:upper };
+  const upper = extractPlate(text.toUpperCase());
+  if(state.boxes.some(b => b.id === upper)) return { type:'box', id:upper };
+  return { type:'key', id:upper };
 }
 
 function extractPlate(raw){
@@ -165,12 +189,15 @@ function toggleScanner(){
   const btn = document.getElementById('scanToggleBtn');
   if(scannerActive){ stopScanner(); btn.textContent='Open Camera'; return; }
   btn.textContent='Stop Camera';
-  startScanner('reader', (raw)=>{
+  const onResult = (raw)=>{
     btn.textContent='Open Camera';
     const parsed = parseScannedValue(raw);
     if(parsed.type==='key') showKeyDetail(parsed.id, null);
     else renderBoxHub(parsed.id, 'scankey');
-  });
+  };
+  startScanner('reader', onResult);
+  const flipBtn = document.getElementById('flipBtn');
+  if(flipBtn) flipBtn.onclick = ()=>flipCamera('reader', onResult);
 }
 
 function lookupManualBox(){
@@ -181,7 +208,7 @@ function lookupManualBox(){
   else renderBoxHub(parsed.id, 'scankey');
 }
 
-/* ============ BOX HUB: Scan Key + List Key ============ */
+/* ============ BOX HUB ============ */
 function renderBoxHub(boxId, activeSub){
   stopScanner();
   const box = state.boxes.find(b=>b.id===boxId);
@@ -220,13 +247,36 @@ function renderBoxHub(boxId, activeSub){
 
 function renderBoxHubListKey(keysInBox){
   const content = document.getElementById('boxHubContent');
-  content.innerHTML = keysInBox.length===0
-    ? '<p class="empty-hint">No keys have been registered in this box yet. Scan a key to begin.</p>'
-    : keysInBox.map(({keyId,lastEntry})=>{
+  if(keysInBox.length===0){
+    content.innerHTML='<p class="empty-hint">No keys have been registered in this box yet. Scan a key to begin.</p>'; return;
+  }
+  content.innerHTML = `
+    <div class="scan-manual" style="margin-bottom:10px;">
+      <input type="text" id="listKeySearch" placeholder="Search plate number..." oninput="filterListKey()">
+    </div>
+    <div id="listKeyResult"></div>
+  `;
+  window._keysInBox = keysInBox;
+  filterListKey();
+}
+
+function filterListKey(){
+  const q = (document.getElementById('listKeySearch')?.value||'').toLowerCase();
+  const filtered = (window._keysInBox||[]).filter(({keyId})=>{
+    const master = state.keyMaster.find(k=>k.keyId===keyId);
+    const label = master ? master.plateNumber : keyId;
+    return label.toLowerCase().includes(q) || keyId.toLowerCase().includes(q);
+  });
+  const el = document.getElementById('listKeyResult');
+  if(!el) return;
+  el.innerHTML = filtered.length===0 ? '<p class="empty-hint">Not found.</p>'
+    : filtered.map(({keyId,lastEntry})=>{
         const isTersedia = lastEntry.aksi==='kembali';
+        const master = state.keyMaster.find(k=>k.keyId===keyId);
+        const label = master ? master.plateNumber : keyId;
         return `<div class="key-item">
-          <div class="kid">${keyId}</div>
-          <span class="badge ${isTersedia?'tersedia':'dipinjam'}">${isTersedia?'Tersedia':'Dipinjam: '+(lastEntry.nama||'-')}</span>
+          <div class="kid">${label}</div>
+          <span class="badge ${isTersedia?'tersedia':'dipinjam'}">${isTersedia?'Available':'Taken: '+(lastEntry.nama||'-')}</span>
         </div>`;
       }).join('');
 }
@@ -241,6 +291,7 @@ function renderBoxHubScanKey(box){
     <div id="reader-boxhub" style="width:100%"></div>
     <div class="btn-row">
       <button class="btn btn-outline" id="boxHubScanBtn" onclick="toggleBoxHubScanner('${box.id}')">Open Camera</button>
+      <button class="btn btn-outline" id="boxHubFlipBtn">Change the camera</button>
     </div>
     <div id="boxHubKeyResult" style="margin-top:14px;"></div>
   `;
@@ -248,13 +299,16 @@ function renderBoxHubScanKey(box){
 
 function toggleBoxHubScanner(boxId){
   const btn = document.getElementById('boxHubScanBtn');
-  if(scannerActive){ stopScanner(); btn.textContent='Mulai Kamera'; return; }
-  btn.textContent='Berhenti Kamera';
-  startScanner('reader-boxhub', (raw)=>{
-    btn.textContent='Mulai Kamera';
+  if(scannerActive){ stopScanner(); btn.textContent='Open Camera'; return; }
+  btn.textContent='Stop Camera';
+  const onResult = (raw)=>{
+    btn.textContent='Open Camera';
     const parsed = parseScannedValue(raw);
     showKeyDetail(parsed.id, boxId);
-  });
+  };
+  startScanner('reader-boxhub', onResult);
+  const flipBtn = document.getElementById('boxHubFlipBtn');
+  if(flipBtn) flipBtn.onclick = ()=>flipCamera('reader-boxhub', onResult);
 }
 
 function boxHubLookupManual(boxId){
@@ -269,11 +323,11 @@ function resetToScan(){
   location.href = window.location.pathname;
 }
 
-/* ============ KEY DETAIL: Pinjam / Kembalikan ============ */
+/* ============ KEY DETAIL ============ */
 function showKeyDetail(keyId, fromBoxId){
   const targetEl = fromBoxId ? document.getElementById('boxHubKeyResult') : document.getElementById('mainArea');
   const last = latestEntryForKey(keyId);
-  const isTersedia = !last || last.aksi === 'kembali'; // belum ada histori = anggap tersedia
+  const isTersedia = !last || last.aksi === 'kembali';
   const currentBox = last ? last.boxId : (fromBoxId || '-');
   const wrapStart = fromBoxId ? '' : '<div class="card">';
   const wrapEnd = fromBoxId ? '' : '</div>';
@@ -310,7 +364,6 @@ async function prosesAksi(keyId, aksi, fromBoxId){
   if(aksi==='pinjam' && !isTersedia){ showToast('Kunci ini sedang dipinjam oleh '+(last.nama||'orang lain')); return; }
   if(aksi==='kembali' && isTersedia){ showToast('Kunci ini belum dipinjam'); return; }
 
-  // boxId yang dipakai: box tempat scan dilakukan (fromBoxId), atau box terakhir kalau scan dari tab utama
   const boxId = fromBoxId || (last ? last.boxId : '');
   if(!boxId){ showToast('Box tidak diketahui, scan dari dalam box terlebih dahulu'); return; }
 
